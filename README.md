@@ -69,7 +69,11 @@ hal2vg pinches each genome to its parent along whole aligned segments, mismatche
 block of the pinch graph can hold more than one base at a position.  By default, hal2vg works out
 where each such block divides and how, and makes the nodes from that plan as it builds the graph,
 without changing the pinch graph.  DNA is read in windows to do this: `--baseBuffer` sets their
-total size in bytes (default 67108864), and is not a limit on memory use.
+total size in bytes (default 67108864), and is not a limit on memory use.  On a HAL format 3 input,
+`--threads N` plans the blocks on N threads, each reading its own windows; the graph is the same for
+any N.  HAL's own API is read on one thread, so on HDF5 and mmap inputs the plans are made on one.
+On the HPRC v2.1 chr1 alignment (466 haplotypes) this took hal2vg from 4,416 s to 3,512 s on 8
+threads: what remains is building the graph, which is serial.
 
 `--legacyConversion` instead splits those blocks in the pinch graph itself, as hal2vg used to,
 which costs a pinch segment for every member of every piece and so far more memory on large

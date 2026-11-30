@@ -16,6 +16,9 @@
 #include <deque>
 #include <functional>
 #include <unordered_map>
+#include <atomic>
+#include <exception>
+#include <thread>
 #include <sys/stat.h>
 #include "low_memory_plan.hpp"
 #if defined(__GLIBC__) && !defined(HAVE_JEMALLOC)
@@ -128,6 +131,15 @@ public:
     virtual void fetch(size_t genome, size_t sequence, int64_t start, int64_t length, string& out) = 0;
     // nothing of the genome is wanted again soon: give back what is held for it
     virtual void release(size_t genome) {}
+
+    // fetch on a thread of its own, at the same time as the reader and other fetchers do
+    class Fetcher {
+    public:
+        virtual ~Fetcher() {}
+        virtual void fetch(size_t genome, size_t sequence, int64_t start, int64_t length, string& out) = 0;
+    };
+    // a new fetcher, or none if the backend can only be read on one thread at a time (HAL's API)
+    virtual unique_ptr<Fetcher> concurrent_fetcher() { return nullptr; }
 
 protected:
     // the root first, then every genome after its parent, a genome's children in their order
@@ -317,6 +329,19 @@ public:
     void release(size_t genome) override {
         dna.recycle();
     }
+    // a DnaReader per thread, on the one alignment
+    unique_ptr<Fetcher> concurrent_fetcher() override {
+        struct DnaFetcher : public Fetcher {
+            DnaFetcher(shared_ptr<const hal3::api::Alignment> alignment,
+                       const vector<const hal3::api::Genome*>& genomes) : dna(alignment), genomes(genomes) {}
+            void fetch(size_t genome, size_t sequence, int64_t start, int64_t length, string& out) override {
+                dna.fetch(genomes.at(genome), sequence, start, start + length, out);
+            }
+            hal3::api::DnaReader dna;
+            const vector<const hal3::api::Genome*>& genomes;
+        };
+        return unique_ptr<Fetcher>(new DnaFetcher(alignment, genomes));
+    }
     void scan_runs(size_t genome, const function<void(const AlignedRun&)>& visit) override {
         if (parent(genome) < 0) {
             return;
@@ -444,6 +469,11 @@ static void initParser(CLParser* optionsParser) {
                              "bytes of DNA read at a time to find where a block's members disagree "
                              "(not a limit on memory use)",
                              size_t(64 * 1024 * 1024));
+    optionsParser->addOption("threads",
+                             "threads to find where blocks' members disagree, each reading up to "
+                             "--baseBuffer bytes at a time.  HAL format 3 input only: HAL's API is read on one. "
+                             "The graph is the same for any number",
+                             size_t(1));
     optionsParser->setDescription("Convert HAL alignment to handle graph");
 
 }
@@ -499,7 +529,8 @@ static void pinch_to_handle(AlignmentReader& alignment, size_t genome,
 static void build_low_memory_plans(stPinchThreadSet* threadSet,
                                    AlignmentReader& alignment,
                                    const PinchThreads& threads,
-                                   LowMemoryPlans& plans, bool progress, size_t bufferBytes);
+                                   LowMemoryPlans& plans, bool progress, size_t bufferBytes,
+                                   size_t numThreads);
 
 static void pinch_to_handle_low_memory(AlignmentReader& alignment, size_t genome,
                                         const PinchThreads& threads,
@@ -527,6 +558,7 @@ int main(int argc, char** argv) {
     bool progress;
     bool legacyConversion;
     size_t baseBuffer;
+    size_t numThreads;
     bool halInMemory;
     try {
         optionsParser.parseOptions(argc, argv);
@@ -551,6 +583,10 @@ int main(int argc, char** argv) {
         baseBuffer = optionsParser.getOption<size_t>("baseBuffer");
         if (baseBuffer == 0) {
             throw hal_exception("--baseBuffer must be positive");
+        }
+        numThreads = optionsParser.getOption<size_t>("threads");
+        if (numThreads == 0) {
+            throw hal_exception("--threads must be positive");
         }
         // hal reads these itself; getFlagAlt would warn about --inMemory a second time
         halInMemory = optionsParser.getFlag("hdf5InMemory") || optionsParser.getFlag("inMemory");
@@ -747,7 +783,8 @@ int main(int argc, char** argv) {
             split_blocks_by_base(threadSet, *alignment, threads, progress);
             stPinchThreadSet_joinTrivialBoundaries(threadSet);
         } else {
-            build_low_memory_plans(threadSet, *alignment, threads, lowMemoryPlans, progress, baseBuffer);
+            build_low_memory_plans(threadSet, *alignment, threads, lowMemoryPlans, progress, baseBuffer,
+                                   numThreads);
             // Plans own no HAL pointers. Release the cohort's arrays now; conversion
             // reopens only its current genome and reads one sequence at a time.
             for (size_t genome : threadGenomes) {
@@ -1319,83 +1356,166 @@ size_t resolve_haplotype_naming(string& genome_name) {
     return haplotype;
 }
 
+// The plan of one block, or none if its members agree at every position.  It only reads the
+// pinch graph, so blocks can be planned on several threads at once, each with its own fetch.
+template<typename Fetch>
+static unique_ptr<LowMemoryBlock> plan_block(stPinchBlock* block, const PinchThreads& threads,
+                                             size_t bufferBytes, Fetch&& fetch) {
+    auto result = unique_ptr<LowMemoryBlock>(new LowMemoryBlock());
+    // the plans are kept until the graph is built, so none of their space should be spare
+    result->members.reserve(stPinchBlock_getDegree(block));
+    stPinchBlockIt memberIt = stPinchBlock_getSegmentIterator(block);
+    for (stPinchSegment* member = stPinchBlockIt_getNext(&memberIt); member != nullptr;
+         member = stPinchBlockIt_getNext(&memberIt)) {
+        result->members.push_back(member);
+    }
+    // Stable pointer order gives one compact member lookup per ORIGINAL segment,
+    // rather than a hash entry for every expanded segment.
+    sort(result->members.begin(), result->members.end(), less<stPinchSegment*>());
+    const size_t degree = result->members.size();
+    const uint64_t length = stPinchBlock_getLength(block);
+    const size_t window = max(size_t(1), bufferBytes / degree);
+    vector<SequenceRef> sequences(degree);
+    vector<int64_t> starts(degree);
+    vector<bool> forward(degree);
+    vector<string> bases(degree);
+    for (size_t i = 0; i < degree; ++i) {
+        sequences[i] = threads.sequence(stPinchSegment_getName(result->members[i]));
+        starts[i] = stPinchSegment_getStart(result->members[i]);
+        forward[i] = stPinchSegment_getBlockOrientation(result->members[i]) != 0;
+    }
+    hal2vg_low_memory::Builder builder(degree);
+    vector<uint8_t> key(degree), previous;
+    uint64_t stamp = 0, seen[256] = {0};
+    uint8_t group[256] = {0};
+    for (uint64_t begin = 0; begin < length;) {
+        const size_t count = min<uint64_t>(window, length - begin);
+        for (size_t i = 0; i < degree; ++i) {
+            const uint64_t start = starts[i] + (forward[i] ? begin : length - begin - count);
+            fetch(sequences[i].genome, sequences[i].sequence, start, count, bases[i]);
+            for (char& base : bases[i]) base = upper_base(base);
+            if (!forward[i]) reverseComplement(bases[i]);
+        }
+        for (size_t position = 0; position < count; ++position) {
+            ++stamp;
+            unsigned groups = 0;
+            for (size_t i = 0; i < degree; ++i) {
+                const unsigned char base = bases[i][position];
+                if (seen[base] != stamp) {
+                    seen[base] = stamp;
+                    group[base] = groups++;
+                }
+                key[i] = group[base];
+            }
+            if (previous.empty()) {
+                previous = key;
+            } else if (key != previous) {
+                builder.append_run(previous, begin + position);
+                previous.swap(key);
+            }
+        }
+        begin += count;
+    }
+    builder.append_run(previous, length);
+    if (!builder.has_disagreement()) {
+        return nullptr;
+    }
+    result->plan = builder.finish();
+    return result;
+}
+
+// The plans of every block whose members disagree somewhere.  Blocks are taken a million at a
+// time, in the pinch graph's order, and those of each million are planned on numThreads threads
+// if the alignment can be read on more than one; the plans are the same either way.
 static void build_low_memory_plans(stPinchThreadSet* threadSet,
                                    AlignmentReader& alignment,
                                    const PinchThreads& threads,
-                                   LowMemoryPlans& plans, bool progress, size_t bufferBytes) {
+                                   LowMemoryPlans& plans, bool progress, size_t bufferBytes,
+                                   size_t numThreads) {
+    vector<unique_ptr<AlignmentReader::Fetcher>> fetchers;
+    for (size_t i = 0; numThreads > 1 && i < numThreads; ++i) {
+        unique_ptr<AlignmentReader::Fetcher> fetcher = alignment.concurrent_fetcher();
+        if (!fetcher) {
+            if (progress) {
+                cerr << "planning on one thread: this alignment can only be read on one" << endl;
+            }
+            fetchers.clear();
+            break;
+        }
+        fetchers.push_back(std::move(fetcher));
+    }
     uint64_t visited = 0, virtualNodes = 0, labelBytes = 0, storageBytes = 0;
+    const uint64_t batchBlocks = 1000000;
+    vector<stPinchBlock*> batch;
+    vector<unique_ptr<LowMemoryBlock>> results;
     stPinchThreadSetBlockIt blockIt = stPinchThreadSet_getBlockIt(threadSet);
-    for (stPinchBlock* block = stPinchThreadSetBlockIt_getNext(&blockIt); block != nullptr;
-         block = stPinchThreadSetBlockIt_getNext(&blockIt)) {
-        ++visited;
-        if (stPinchBlock_getDegree(block) < 2) continue;
-        auto result = unique_ptr<LowMemoryBlock>(new LowMemoryBlock());
-        // the plans are kept until the graph is built, so none of their space should be spare
-        result->members.reserve(stPinchBlock_getDegree(block));
-        stPinchBlockIt memberIt = stPinchBlock_getSegmentIterator(block);
-        for (stPinchSegment* member = stPinchBlockIt_getNext(&memberIt); member != nullptr;
-             member = stPinchBlockIt_getNext(&memberIt)) {
-            result->members.push_back(member);
-        }
-        // Stable pointer order gives one compact member lookup per ORIGINAL segment,
-        // rather than a hash entry for every expanded segment.
-        sort(result->members.begin(), result->members.end(), less<stPinchSegment*>());
-        const size_t degree = result->members.size();
-        const uint64_t length = stPinchBlock_getLength(block);
-        const size_t window = max(size_t(1), bufferBytes / degree);
-        vector<SequenceRef> sequences(degree);
-        vector<int64_t> starts(degree);
-        vector<bool> forward(degree);
-        vector<string> bases(degree);
-        for (size_t i = 0; i < degree; ++i) {
-            sequences[i] = threads.sequence(stPinchSegment_getName(result->members[i]));
-            starts[i] = stPinchSegment_getStart(result->members[i]);
-            forward[i] = stPinchSegment_getBlockOrientation(result->members[i]) != 0;
-        }
-        hal2vg_low_memory::Builder builder(degree);
-        vector<uint8_t> key(degree), previous;
-        uint64_t stamp = 0, seen[256] = {0};
-        uint8_t group[256] = {0};
-        for (uint64_t begin = 0; begin < length;) {
-            const size_t count = min<uint64_t>(window, length - begin);
-            for (size_t i = 0; i < degree; ++i) {
-                const uint64_t start = starts[i] + (forward[i] ? begin : length - begin - count);
-                alignment.fetch(sequences[i].genome, sequences[i].sequence, start, count, bases[i]);
-                for (char& base : bases[i]) base = upper_base(base);
-                if (!forward[i]) reverseComplement(bases[i]);
+    for (bool more = true; more;) {
+        batch.clear();
+        uint64_t examined = 0;
+        stPinchBlock* block = nullptr;
+        while (examined < batchBlocks && (block = stPinchThreadSetBlockIt_getNext(&blockIt)) != nullptr) {
+            ++examined;
+            if (stPinchBlock_getDegree(block) >= 2) {
+                batch.push_back(block);
             }
-            for (size_t position = 0; position < count; ++position) {
-                ++stamp;
-                unsigned groups = 0;
-                for (size_t i = 0; i < degree; ++i) {
-                    const unsigned char base = bases[i][position];
-                    if (seen[base] != stamp) {
-                        seen[base] = stamp;
-                        group[base] = groups++;
+        }
+        more = block != nullptr;
+        results.clear();
+        results.resize(batch.size());
+        if (fetchers.empty()) {
+            auto fetch = [&](size_t genome, size_t sequence, int64_t start, int64_t length, string& out) {
+                alignment.fetch(genome, sequence, start, length, out);
+            };
+            for (size_t i = 0; i < batch.size(); ++i) {
+                results[i] = plan_block(batch[i], threads, bufferBytes, fetch);
+            }
+        } else {
+            // each thread takes the next few blocks of the batch until there are none
+            atomic<size_t> next(0);
+            vector<exception_ptr> errors(fetchers.size());
+            vector<thread> workers;
+            for (size_t t = 0; t < fetchers.size(); ++t) {
+                workers.emplace_back([&, t]() {
+                    try {
+                        AlignmentReader::Fetcher& fetcher = *fetchers[t];
+                        auto fetch = [&](size_t genome, size_t sequence, int64_t start, int64_t length, string& out) {
+                            fetcher.fetch(genome, sequence, start, length, out);
+                        };
+                        for (size_t first; (first = next.fetch_add(16)) < batch.size();) {
+                            for (size_t i = first; i < min(first + 16, batch.size()); ++i) {
+                                results[i] = plan_block(batch[i], threads, bufferBytes, fetch);
+                            }
+                        }
+                    } catch (...) {
+                        errors[t] = current_exception();
+                        next = batch.size();
                     }
-                    key[i] = group[base];
-                }
-                if (previous.empty()) {
-                    previous = key;
-                } else if (key != previous) {
-                    builder.append_run(previous, begin + position);
-                    previous.swap(key);
+                });
+            }
+            for (thread& worker : workers) {
+                worker.join();
+            }
+            for (const exception_ptr& error : errors) {
+                if (error) {
+                    rethrow_exception(error);
                 }
             }
-            begin += count;
         }
-        builder.append_run(previous, length);
-        if (builder.has_disagreement()) {
-            result->plan = builder.finish();
+        for (size_t i = 0; i < batch.size(); ++i) {
+            if (!results[i]) {
+                continue;
+            }
+            unique_ptr<LowMemoryBlock>& result = results[i];
             virtualNodes += result->plan.nodes.size();
             labelBytes += result->plan.labels.size();
             // the block itself and its entry in the plans table are about as big as its
             // vectors are on a small block, so they are counted too
             storageBytes += result->plan.storage_bytes() + result->members.capacity() * sizeof(stPinchSegment*) +
                 sizeof(LowMemoryBlock) + sizeof(LowMemoryPlans::value_type) + 2 * sizeof(void*);
-            plans.emplace(block, std::move(result));
+            plans.emplace(batch[i], std::move(result));
         }
-        if (progress && visited % 1000000 == 0) {
+        visited += examined;
+        if (progress && examined == batchBlocks) {
             cerr << "examined " << visited << " blocks: " << plans.size() << " to separate into "
                  << virtualNodes << " nodes" << endl;
         }

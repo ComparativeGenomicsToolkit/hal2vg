@@ -6,7 +6,7 @@ BASH_TAP_ROOT=./bash-tap
 PATH=..:$PATH
 PATH=../deps/hal/bin:$PATH
 
-plan tests 15
+plan tests 18
 
 maf2hal small/small.maf small.hal
 hal2vg small.hal > small.vg
@@ -38,8 +38,14 @@ hal2vg small.hal --inMemory --refGenomes human --targetGenomes human,chimp > sma
 hal2vg small.f3.hal --inMemory --refGenomes human --targetGenomes human,chimp > small.f3.opts.vg
 is "$(cmp small.opts.vg small.f3.opts.vg && echo same)" same "...and with targets and reference paths (--inMemory is accepted and does nothing)"
 
+# --threads: blocks planned on several threads (format 3; HAL's API is read on one), the same graph
+hal2vg small.f3.hal --threads 3 > small.f3.t3.vg
+is "$(cmp small.vg small.f3.t3.vg && echo same)" same "--threads 3 makes the same graph"
+hal2vg small.hal --threads 3 > small.t3.vg
+is "$(cmp small.vg small.t3.vg && echo same)" same "...and from HAL's API, which plans on one thread"
+
 rm -rf small.vg small.json small.legacy.vg small.legacy.json small.f3.hal small.f3dir.hal small.f3.vg small.f3dir.vg \
-   small.f3.legacy.vg small.opts.vg small.f3.opts.vg
+   small.f3.legacy.vg small.opts.vg small.f3.opts.vg small.f3.t3.vg small.t3.vg
 
 # a block with a member on the reverse strand, and up to four different bases at a position (the
 # lower case t is the same base as T), in which the two conversions store some nodes in opposite
@@ -70,8 +76,10 @@ hal2vg rev.f3.hal > rev.f3.vg
 hal2vg rev.f3.hal --legacyConversion > rev.f3.legacy.vg
 is "$(cmp rev.vg rev.f3.vg && echo same)" same "a reversed member's graph is the same from format 3"
 is "$(cmp rev.legacy.vg rev.f3.legacy.vg && echo same)" same "...with --legacyConversion too"
+hal2vg rev.f3.hal --threads 2 > rev.f3.t2.vg
+is "$(cmp rev.vg rev.f3.t2.vg && echo same)" same "...and planned on two threads"
 
-rm -f rev.maf rev.hal rev.vg rev.legacy.vg rev.f3.hal rev.f3.vg rev.f3.legacy.vg
+rm -f rev.maf rev.hal rev.vg rev.legacy.vg rev.f3.hal rev.f3.vg rev.f3.legacy.vg rev.f3.t2.vg
 
 rm -f small.hal 
 
