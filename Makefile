@@ -77,7 +77,7 @@ ${jemallocPath}/lib/libjemalloc.a :
 	  env CFLAGS="-O3 -g" CXXFLAGS="-O3 -g" LDFLAGS="" LIBS="" ${MAKE} build_lib_static
 
 hal2vg : hal2vg.o ${basicLibsDependencies} ${hal3Libs}
-	${cpp} ${CXXFLAGS} ${ompLibs} -pthread hal2vg.o  ${hal3Libs} ${basicLibs} -lz -o hal2vg
+	${cpp} ${CXXFLAGS} ${ompLibs} -pthread hal2vg.o  ${hal3Libs} ${basicLibs} -lz ${hal3LDLIBS} -o hal2vg
 
 clip-vg.o : clip-vg.cpp ${basicLibsDependencies}
 	${cpp} ${CXXFLAGS} -I . clip-vg.cpp -c

@@ -9,10 +9,12 @@ halPath=${halRootPath}/lib
 halIncPath=${halRootPath}/api/inc
 
 # HAL format 3 (hal's format3/), which hal2vg reads beside HDF5 and mmap: its library and the
-# two it is built on, liftmap and twobit64 (hal's submodules).  liftmap is built without its
-# HTTP backend, so there is no libcurl to link
+# two it is built on, liftmap and twobit64 (hal's submodules).  hal builds liftmap with its
+# HTTP backend when libcurl links (not in a -static build without a static libcurl), so
+# libcurl is linked when the library calls it, as hal's own format3/Makefile does
 hal3IncPath=${halRootPath}/format3/inc
 hal3Libs = ${halPath}/libHal3.a ${halRootPath}/submodules/twobit64/libtwobit64.a ${halRootPath}/submodules/liftmap/libliftmap.a
+hal3LDLIBS = $(shell nm ${halRootPath}/submodules/liftmap/libliftmap.a 2>/dev/null | grep -q ' U curl_easy_init' && echo -lcurl)
 
 libbdsgPath=${rootPath}/deps/libbdsg-easy
 
