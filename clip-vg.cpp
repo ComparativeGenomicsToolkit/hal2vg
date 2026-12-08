@@ -65,13 +65,22 @@ void help(char** argv) {
        << "    -L, --leave-aligned       When used in conjunction with -d, paths are prserved if they align to a non-dropped path" << endl 
        << "    -o, --out-bed FILE        Save all clipped intervals here" << endl
        << "    -p, --progress            Print progress" << endl
+       << endl
+       << "Graph reference paths (names beginning gref_, as vg paths -u writes them) are carried along" << endl
+       << "as passengers, unless -e names them: they count as coverage nowhere, are not clipped on their" << endl
+       << "own account, and are cut wherever a node they visit is removed.  The graph comes out as it" << endl
+       << "would without them, and they are cut down to what is left of it.  Edges no other path uses are" << endl
+       << "left in, as they are for every path, for vg clip -d 1 to take out.  A -b interval can still" << endl
+       << "name one: the path is cut there, and a node the interval ends inside is divided, but no node" << endl
+       << "is removed with it." << endl
        << endl;
-}    
+}
 
 static unordered_map<string, vector<pair<int64_t, int64_t>>> load_bed(istream& bed_stream, const string& ref_prefix);
 static unordered_map<string, vector<pair<int64_t, int64_t>>> find_unaligned(const PathHandleGraph* graph, int64_t max_unaligned,
                                                                             const string& ref_prefix, const string& anchor_prefix,
-                                                                            const unordered_set<nid_t>& anchor_nodes);
+                                                                            const unordered_set<nid_t>& anchor_nodes,
+                                                                            const unordered_set<path_handle_t>& passengers);
 static void build_anchor_nodes(const PathHandleGraph* graph, const string& anchor_prefix,
                                unordered_set<nid_t>& anchor_nodes_out);
 static unique_ptr<MutablePathMutableHandleGraph> load_graph(istream& graph_stream);
@@ -90,13 +99,61 @@ static void forwardize_paths(MutablePathMutableHandleGraph* graph, const string&
 static void forwardize_nonref_paths(MutablePathMutableHandleGraph* graph, const string& ref_prefix, bool progress);
 static void flip_node(MutablePathMutableHandleGraph* graph, nid_t node_id);
 static vector<unordered_set<nid_t>> weakly_connected_components(const HandleGraph* graph);
-static void drop_paths(MutablePathMutableHandleGraph* graph, const string& drop_prefix, bool leave_aligned, bool progress);
+static void drop_paths(MutablePathMutableHandleGraph* graph, const string& drop_prefix, bool leave_aligned,
+                       const string& ref_prefix, bool progress);
+
+// Graph reference (gref) paths are the cover vg paths -u adds: a copy of each reference path and
+// the fragments hanging off it.  vg moves their sample into a gref_ namespace and tells them apart
+// by that prefix alone (GrefCover::is_gref_derived), and so does this.
+//
+// Unless -e names them, they are passengers: coordinates laid over the haplotypes rather than
+// sequence of their own, so they are no evidence that anything aligns.  They never count as
+// coverage, are never clipped as paths of their own (a BED interval on one, which is asked for by
+// name, still is), and are cut out of every node that is destroyed.  Clipping a graph that carries
+// them then destroys exactly what clipping it without them would, and what is left of them is the
+// same as cutting them down to that graph afterwards.  Nothing here assumes a passenger shares its
+// nodes with anything else.
+static const string gref_prefix = "gref_";
+
+static inline bool is_passenger_name(const string& path_name, const string& ref_prefix) {
+    return path_name.compare(0, gref_prefix.length(), gref_prefix) == 0 &&
+        (ref_prefix.empty() || path_name.compare(0, ref_prefix.length(), ref_prefix) != 0);
+}
+
+static unordered_set<path_handle_t> find_passengers(const PathHandleGraph* graph, const string& ref_prefix) {
+    unordered_set<path_handle_t> passengers;
+    graph->for_each_path_handle([&](path_handle_t path_handle) {
+            if (is_passenger_name(graph->get_path_name(path_handle), ref_prefix)) {
+                passengers.insert(path_handle);
+            }
+        });
+    return passengers;
+}
+
+// how many steps on the node belong to paths other than passengers, counting no further than limit
+static size_t count_carrier_steps(const PathHandleGraph* graph, handle_t handle,
+                                  const unordered_set<path_handle_t>& passengers,
+                                  size_t limit = numeric_limits<size_t>::max()) {
+    size_t count = 0;
+    graph->for_each_step_on_handle(handle, [&](step_handle_t step_handle) {
+            if (!passengers.count(graph->get_path_handle_of_step(step_handle))) {
+                ++count;
+            }
+            return count < limit;
+        });
+    return count;
+}
+
+static size_t chop_passengers(MutablePathMutableHandleGraph* graph, const unordered_set<nid_t>& doomed,
+                              unordered_set<path_handle_t>& passengers, size_t* pieces_out = nullptr);
 
 // Is this step aligned?  With an anchor prefix that means the node sits on one of those paths;
-// without one it means some other path visits the node.  find_unaligned uses this to cut intervals
-// and extend_flanks uses it to decide how far to extend them, so they never disagree.
+// without one it means some path other than this one and the passengers visits the node.
+// find_unaligned uses this to cut intervals and extend_flanks uses it to decide how far to extend
+// them, so they never disagree.
 static bool step_is_aligned(const PathHandleGraph* graph, handle_t handle, path_handle_t path_handle,
-                            const unordered_set<nid_t>& anchor_nodes, bool have_anchor_prefix) {
+                            const unordered_set<nid_t>& anchor_nodes, bool have_anchor_prefix,
+                            const unordered_set<path_handle_t>& passengers) {
     if (anchor_nodes.count(graph->get_id(handle))) {
         return true;
     }
@@ -105,7 +162,8 @@ static bool step_is_aligned(const PathHandleGraph* graph, handle_t handle, path_
     }
     bool aligned = false;
     graph->for_each_step_on_handle(handle, [&](step_handle_t other) {
-            if (graph->get_path_handle_of_step(other) != path_handle) {
+            path_handle_t other_path = graph->get_path_handle_of_step(other);
+            if (other_path != path_handle && !passengers.count(other_path)) {
                 aligned = true;
             }
             return !aligned;
@@ -117,9 +175,11 @@ static void extend_flanks(const PathHandleGraph* graph,
                           unordered_map<string, vector<pair<int64_t, int64_t>>>& intervals,
                           int64_t max_flank, double threshold,
                           const unordered_set<nid_t>& anchor_nodes, bool have_anchor_prefix,
+                          const unordered_set<path_handle_t>& passengers,
                           bool progress);
 
-static unordered_map<string, vector<pair<int64_t, int64_t>>> get_path_intervals(const PathHandleGraph* graph);
+static unordered_map<string, vector<pair<int64_t, int64_t>>> get_path_intervals(const PathHandleGraph* graph,
+                                                                                const string& ref_prefix);
 static void sever_one_sided_inversions(const PathHandleGraph* graph,
                                        unordered_map<string, vector<pair<int64_t, int64_t>>>& intervals,
                                        const string& ref_prefix, const string& ignore_prefix,
@@ -422,9 +482,17 @@ int main(int argc, char** argv) {
         }
     }
 
+    // what decides anything below is worked out before any path is chopped, so one table of the
+    // passengers serves all of it.  chop_path_intervals and drop_paths, which cut them, keep their own
+    unordered_set<path_handle_t> passengers = find_passengers(graph.get(), ref_prefix);
+    if (progress && !passengers.empty()) {
+        cerr << "[clip-vg]: Carrying " << passengers.size() << " graph reference (" << gref_prefix
+             << ") paths as passengers" << endl;
+    }
+
     unordered_map<string, vector<pair<int64_t, int64_t>>> input_graph_intervals;
     if (!out_bed_path.empty()) {
-        input_graph_intervals = get_path_intervals(graph.get());
+        input_graph_intervals = get_path_intervals(graph.get(), ref_prefix);
         if (progress) {
             cerr << "[clip-vg]: Graph has " << input_graph_intervals.size() << " paths." << endl;
         }
@@ -442,6 +510,9 @@ int main(int argc, char** argv) {
     } else if (min_length != 0) {
         // apply min length to all paths to get intervals
         graph->for_each_path_handle([&](path_handle_t path_handle) {
+                if (passengers.count(path_handle)) {
+                    return;
+                }
                 string path_name = graph->get_path_name(path_handle);
                 if (ref_prefix.empty() || path_name.substr(0, ref_prefix.length()) != ref_prefix) {
                     int64_t path_length = 0;
@@ -461,12 +532,12 @@ int main(int argc, char** argv) {
                  << " using anchor prefix " << anchor_prefix << " and ref prefix " << ref_prefix << endl;
         }
         bed_intervals = find_unaligned(graph.get(), max_unaligned, ref_prefix, anchor_prefix,
-                                       anchor_nodes);
+                                       anchor_nodes, passengers);
     }
-    
+
     if (flank > 0 && !bed_intervals.empty()) {
         extend_flanks(graph.get(), bed_intervals, flank, flank_threshold, anchor_nodes,
-                      !anchor_prefix.empty(), progress);
+                      !anchor_prefix.empty(), passengers, progress);
 
         // Mott's rule walks past a locally aligned stretch when unaligned sequence resumes beyond
         // it, so two intervals with a short gap between them can each extend across it and end up
@@ -534,11 +605,11 @@ int main(int argc, char** argv) {
     }
 
     if (!drop_prefix.empty()) {
-        drop_paths(graph.get(), drop_prefix, leave_aligned_drop_paths, progress);
+        drop_paths(graph.get(), drop_prefix, leave_aligned_drop_paths, ref_prefix, progress);
     }
 
     if (!out_bed_path.empty()) {
-        unordered_map<string, vector<pair<int64_t, int64_t>>> output_graph_intervals = get_path_intervals(graph.get());
+        unordered_map<string, vector<pair<int64_t, int64_t>>> output_graph_intervals = get_path_intervals(graph.get(), ref_prefix);
 #ifdef debug
         for (const auto& xx : output_graph_intervals) {
             cerr << " got output intervals " << xx.first << " count = " << xx.second.size() << endl;
@@ -623,10 +694,16 @@ void build_anchor_nodes(const PathHandleGraph* graph, const string& anchor_prefi
 
 unordered_map<string, vector<pair<int64_t, int64_t>>> find_unaligned(const PathHandleGraph* graph, int64_t max_unaligned,
                                                                      const string& ref_prefix, const string& anchor_prefix,
-                                                                     const unordered_set<nid_t>& anchor_nodes) {
+                                                                     const unordered_set<nid_t>& anchor_nodes,
+                                                                     const unordered_set<path_handle_t>& passengers) {
     unordered_map<string, vector<pair<int64_t, int64_t>>> intervals;
-    
+
     graph->for_each_path_handle([&](path_handle_t path_handle) {
+            // a passenger is never clipped as a path of its own: it loses only what the nodes
+            // it rides on lose
+            if (passengers.count(path_handle)) {
+                return;
+            }
             string path_name = graph->get_path_name(path_handle);
             if (ref_prefix.empty() || path_name.substr(0, ref_prefix.length()) != ref_prefix) {
                 int64_t offset = 0;
@@ -635,7 +712,7 @@ unordered_map<string, vector<pair<int64_t, int64_t>>> find_unaligned(const PathH
                         handle_t handle = graph->get_handle_of_step(step_handle);
                         int64_t len = (int64_t)graph->get_length(handle);
                         bool aligned = step_is_aligned(graph, handle, path_handle, anchor_nodes,
-                                                       !anchor_prefix.empty());
+                                                       !anchor_prefix.empty(), passengers);
                         // start an unaligned interval
                         if (start < 0 && aligned == false) {
                             start = offset;
@@ -707,9 +784,14 @@ void chop_path_intervals(MutablePathMutableHandleGraph* graph,
     size_t chopped_paths = 0;
     size_t chopped_nodes = 0;
     size_t chopped_bases = 0;
-    
+
+    // the passengers (see is_passenger_name), kept up to date as they are cut
+    unordered_set<path_handle_t> passengers = find_passengers(graph, ref_prefix);
+    size_t passengers_cut = 0;
+    size_t passenger_pieces = 0;
+
     // careful not to iterate and chop, as we could hit new subpaths made
-    vector<path_handle_t> path_handles;    
+    vector<path_handle_t> path_handles;
     graph->for_each_path_handle([&](path_handle_t path_handle) {
             path_handles.push_back(path_handle);
         });
@@ -721,7 +803,9 @@ void chop_path_intervals(MutablePathMutableHandleGraph* graph,
     vector<path_handle_t> subpaths;
     // paths to destroy (faster to do in single api call)
     vector<path_handle_t> paths_to_destroy;
-    
+    // passengers among them, which come out of the table once they are gone
+    vector<path_handle_t> passengers_to_destroy;
+
     for (auto path_handle : path_handles) {
         string path_name = graph->get_path_name(path_handle);
         auto it = bed_intervals.find(path_name);
@@ -732,7 +816,16 @@ void chop_path_intervals(MutablePathMutableHandleGraph* graph,
             }
             auto chopped_handles_subpaths = chop_path(graph, path_handle, it->second);
             auto& chopped_handles = chopped_handles_subpaths.first;
-            subpaths.insert(subpaths.end(), chopped_handles_subpaths.second.begin(), chopped_handles_subpaths.second.end());
+            // only a BED names a passenger.  It is cut as asked, dividing a node that an interval
+            // ends inside as for any path, but no node goes with it: what it leaves behind is no
+            // more its to destroy than it is evidence for anything.  Its pieces stay passengers,
+            // and are left out of the orphan filter
+            bool is_passenger = passengers.count(path_handle);
+            if (is_passenger) {
+                passengers.insert(chopped_handles_subpaths.second.begin(), chopped_handles_subpaths.second.end());
+            } else {
+                subpaths.insert(subpaths.end(), chopped_handles_subpaths.second.begin(), chopped_handles_subpaths.second.end());
+            }
             // an empty interval (as -I makes) splits the path without chopping anything: the
             // subpaths still replace the original, or the sequence would be covered twice
             if (!chopped_handles.empty() || !chopped_handles_subpaths.second.empty()) {
@@ -740,6 +833,10 @@ void chop_path_intervals(MutablePathMutableHandleGraph* graph,
                 cerr << "adding path to destroy list" << graph->get_path_name(path_handle) << endl;
 #endif
                 paths_to_destroy.push_back(path_handle);
+                if (is_passenger) {
+                    passengers_to_destroy.push_back(path_handle);
+                    chopped_handles.clear();
+                }
                 for (handle_t handle : chopped_handles) {
                     if (force_clip) {
                         to_destroy.insert(graph->get_id(handle));
@@ -747,7 +844,11 @@ void chop_path_intervals(MutablePathMutableHandleGraph* graph,
                         vector<step_handle_t> steps = graph->steps_of_handle(handle);
                         bool aligned = false;
                         for (size_t i = 0; i < steps.size() && !aligned; ++i) {
-                            string other_path_name = graph->get_path_name(graph->get_path_handle_of_step(steps[i]));
+                            path_handle_t other_path = graph->get_path_handle_of_step(steps[i]);
+                            if (passengers.count(other_path)) {
+                                continue;
+                            }
+                            string other_path_name = graph->get_path_name(other_path);
                             if (path_name.substr(0, path_name.rfind("[")) !=
                                 other_path_name.substr(0, other_path_name.rfind("["))) {
                                 aligned = true;
@@ -782,6 +883,9 @@ void chop_path_intervals(MutablePathMutableHandleGraph* graph,
 #endif
     graph->destroy_paths(paths_to_destroy);
     paths_to_destroy.clear();
+    for (path_handle_t path_handle : passengers_to_destroy) {
+        passengers.erase(path_handle);
+    }
 
     // trim out fragments between clipped regions that would otherwise be left disconnected from the graph
     size_t removed_subpath_count = 0;
@@ -790,9 +894,10 @@ void chop_path_intervals(MutablePathMutableHandleGraph* graph,
     size_t removed_component_base_count = 0;
     if (orphan_filter) {
         for (path_handle_t subpath_handle : subpaths) {
+            // a passenger on the same node connects it to nothing
             bool connected = false;
             graph->for_each_step_in_path(subpath_handle, [&](step_handle_t step_handle) {
-                    connected = graph->steps_of_handle(graph->get_handle_of_step(step_handle)).size() > 1;
+                    connected = count_carrier_steps(graph, graph->get_handle_of_step(step_handle), passengers, 2) > 1;
                     return !connected;
                 });
             if (!connected) {
@@ -814,6 +919,9 @@ void chop_path_intervals(MutablePathMutableHandleGraph* graph,
         // (this would take care of above filter, but we leave that one as it's not dependent on path name)
         if (!ref_prefix.empty()) {
             vector<unordered_set<nid_t>> components = weakly_connected_components(graph);
+            // the nodes of the components that go, in the order they are destroyed
+            vector<nid_t> component_order;
+            unordered_set<nid_t> component_nodes;
             for (auto& component : components) {
                 bool ref_anchored = false;
                 for (auto ni = component.begin(); !ref_anchored && ni != component.end(); ++ni) {
@@ -828,33 +936,49 @@ void chop_path_intervals(MutablePathMutableHandleGraph* graph,
                 if (!ref_anchored) {
                     ++removed_component_count;
                     for (auto node_id : component) {
-                        handle_t node_handle = graph->get_handle(node_id);
-                        removed_component_base_count += graph->get_length(node_handle);
-                        // destroy here instead of adding to to_destroy, becuase we don't care
-                        // if there are paths or not (so don't require -f)
-                        dynamic_cast<DeletableHandleGraph*>(graph)->destroy_handle(node_handle);
-                        if (to_destroy.count(node_id)) {
-                            to_destroy.erase(node_id);
-                        }
+                        component_order.push_back(node_id);
+                        component_nodes.insert(node_id);
                     }
+                }
+            }
+            // these go whatever paths are on them, so the passengers have to come out first
+            passengers_cut += chop_passengers(graph, component_nodes, passengers, &passenger_pieces);
+            for (nid_t node_id : component_order) {
+                handle_t node_handle = graph->get_handle(node_id);
+                removed_component_base_count += graph->get_length(node_handle);
+                // destroy here instead of adding to to_destroy, becuase we don't care
+                // if there are paths or not (so don't require -f)
+                dynamic_cast<DeletableHandleGraph*>(graph)->destroy_handle(node_handle);
+                if (to_destroy.count(node_id)) {
+                    to_destroy.erase(node_id);
                 }
             }
         }
     }
-    
+
+    // a node goes once no path but passengers is left on it.  Which ones, and in what order, is
+    // decided before any passenger is cut: cutting them adds paths, never steps
+    vector<nid_t> doomed_order;
+    unordered_set<nid_t> doomed;
     for (nid_t nid : to_destroy) {
         assert(graph->has_node(nid));
-        handle_t handle = graph->get_handle(nid);
-        if (graph->steps_of_handle(handle).empty()) {
-            chopped_bases += graph->get_length(handle);
-            ++chopped_nodes;
-            dynamic_cast<DeletableHandleGraph*>(graph)->destroy_handle(handle);
-#ifdef debug
-            cerr << "force destroying handle " << graph->get_id(handle) << ":" << graph->get_is_reverse(handle) << endl;
-#endif
+        if (count_carrier_steps(graph, graph->get_handle(nid), passengers, 1) == 0) {
+            doomed_order.push_back(nid);
+            doomed.insert(nid);
         }
     }
-    
+    passengers_cut += chop_passengers(graph, doomed, passengers, &passenger_pieces);
+    for (nid_t nid : doomed_order) {
+        handle_t handle = graph->get_handle(nid);
+        assert(graph->steps_of_handle(handle).empty());
+        chopped_bases += graph->get_length(handle);
+        ++chopped_nodes;
+        dynamic_cast<DeletableHandleGraph*>(graph)->destroy_handle(handle);
+#ifdef debug
+        cerr << "force destroying handle " << nid << endl;
+#endif
+    }
+
     if (progress) {
         cerr << "[clip-vg]: Clipped "
              << chopped_bases << " bases from "
@@ -862,7 +986,11 @@ void chop_path_intervals(MutablePathMutableHandleGraph* graph,
         if (!force_clip) {
             cerr << " in " << chopped_paths << " paths";
         }
-        cerr << endl;        
+        cerr << endl;
+        if (passengers_cut > 0) {
+            cerr << "[clip-vg]: Cut " << passengers_cut << " passenger paths into " << passenger_pieces
+                 << " pieces where their nodes were removed" << endl;
+        }
         if (removed_subpath_count > 0) {
             cerr << "[clip-vg]: " << removed_subpath_count << " orphaned subpaths were removed with total "
                  << removed_subpath_base_count << " bases" << endl;
@@ -1014,8 +1142,65 @@ pair<unordered_set<handle_t>, vector<path_handle_t>> chop_path(MutablePathMutabl
     if (offset < original_path_length) {
         cut_to(original_path_length);
     }
-    
-    return make_pair(chopped_handles, subpaths);    
+
+    return make_pair(chopped_handles, subpaths);
+}
+
+// Cut the passengers out of nodes that are about to be destroyed, so that none is left stepping on
+// a node that is gone.  Each keeps the runs of steps between them as subpaths, named by chop_path
+// with their offsets, as every clipped path is, and is then destroyed itself; the table is kept up to
+// date.  The cuts are on node boundaries, so no node is divided.  Returns how many passengers were
+// cut, and adds the number of pieces they left to pieces_out.
+size_t chop_passengers(MutablePathMutableHandleGraph* graph, const unordered_set<nid_t>& doomed,
+                       unordered_set<path_handle_t>& passengers, size_t* pieces_out) {
+    if (passengers.empty() || doomed.empty()) {
+        return 0;
+    }
+    unordered_set<path_handle_t> touched;
+    for (nid_t node_id : doomed) {
+        graph->for_each_step_on_handle(graph->get_handle(node_id), [&](step_handle_t step_handle) {
+                path_handle_t path_handle = graph->get_path_handle_of_step(step_handle);
+                if (passengers.count(path_handle)) {
+                    touched.insert(path_handle);
+                }
+            });
+    }
+    if (touched.empty()) {
+        return 0;
+    }
+    // in the graph's own order, so that the pieces are made in the same order every time
+    vector<path_handle_t> to_chop;
+    graph->for_each_path_handle([&](path_handle_t path_handle) {
+            if (touched.count(path_handle)) {
+                to_chop.push_back(path_handle);
+            }
+        });
+    for (path_handle_t path_handle : to_chop) {
+        vector<pair<int64_t, int64_t>> intervals;
+        int64_t offset = 0;
+        graph->for_each_step_in_path(path_handle, [&](step_handle_t step_handle) {
+                handle_t handle = graph->get_handle_of_step(step_handle);
+                int64_t len = graph->get_length(handle);
+                if (doomed.count(graph->get_id(handle))) {
+                    if (!intervals.empty() && intervals.back().second == offset) {
+                        intervals.back().second += len;
+                    } else {
+                        intervals.push_back(make_pair(offset, offset + len));
+                    }
+                }
+                offset += len;
+            });
+        vector<path_handle_t> pieces = chop_path(graph, path_handle, intervals).second;
+        passengers.insert(pieces.begin(), pieces.end());
+        if (pieces_out) {
+            *pieces_out += pieces.size();
+        }
+    }
+    graph->destroy_paths(to_chop);
+    for (path_handle_t path_handle : to_chop) {
+        passengers.erase(path_handle);
+    }
+    return to_chop.size();
 }
 
 void replace_path_name_substrings(MutablePathMutableHandleGraph* graph, const vector<string>& to_replace,
@@ -1254,6 +1439,9 @@ void forwardize_nonref_paths(MutablePathMutableHandleGraph* graph, const string&
         return;
     }
 
+    // which way a passenger walks a node is no reason to flip it or not to
+    unordered_set<path_handle_t> passengers = find_passengers(graph, ref_prefix);
+
     // Nodes on a reference path are off limits: forwardize_paths() has just made every
     // reference step forward, and flipping one of these would undo that.  A bit per node id
     // rather than a hash set -- this is one entry per reference base at whole-genome scale.
@@ -1299,6 +1487,9 @@ void forwardize_nonref_paths(MutablePathMutableHandleGraph* graph, const string&
             bool has_step = false;
             bool all_reverse = true;
             graph->for_each_step_on_handle(handle, [&](step_handle_t step_handle) {
+                    if (passengers.count(graph->get_path_handle_of_step(step_handle))) {
+                        return true;
+                    }
                     has_step = true;
                     if (!graph->get_is_reverse(graph->get_handle_of_step(step_handle))) {
                         all_reverse = false;
@@ -1379,14 +1570,18 @@ vector<unordered_set<nid_t>> weakly_connected_components(const HandleGraph* grap
 // this used to get done by hal2vg, but it's useful to keep them around so that -u option will work
 // better.  ie this way, a path that's private to a sample but still in the minigraph will be kept
 // because it aligns to two paths whereas if minigraph paths weren't in, it'd be deleted
-void drop_paths(MutablePathMutableHandleGraph* graph, const string& drop_prefix, bool leave_aligned, bool progress) {
+void drop_paths(MutablePathMutableHandleGraph* graph, const string& drop_prefix, bool leave_aligned,
+                const string& ref_prefix, bool progress) {
 
     unordered_set<nid_t> to_destroy;
     size_t removed_path_count = 0;
     size_t removed_base_count = 0;
 
+    // a passenger on a node keeps it no more than a dropped path does
+    unordered_set<path_handle_t> passengers = find_passengers(graph, ref_prefix);
+
     // careful not to iterate and chop, as we could hit new subpaths made
-    vector<path_handle_t> path_handles;    
+    vector<path_handle_t> path_handles;
     graph->for_each_path_handle([&](path_handle_t path_handle) {
             path_handles.push_back(path_handle);
         });
@@ -1404,7 +1599,7 @@ void drop_paths(MutablePathMutableHandleGraph* graph, const string& drop_prefix,
                     size_t len = graph->get_length(handle);
                     graph->for_each_step_on_handle(handle, [&](step_handle_t step_handle_2) {
                             path_handle_t other_path_handle = graph->get_path_handle_of_step(step_handle_2);
-                            if (other_path_handle != path_handle &&
+                            if (other_path_handle != path_handle && !passengers.count(other_path_handle) &&
                                 graph->get_path_name(other_path_handle).compare(0, drop_prefix.length(), drop_prefix) != 0) {
                                 has_other_path = true;
                                 return false;
@@ -1433,16 +1628,26 @@ void drop_paths(MutablePathMutableHandleGraph* graph, const string& drop_prefix,
         }
         }
 
+    // the passengers come out of the nodes first.  the table is made again, as the loop above
+    // destroys any passenger the prefix also names
+    passengers = find_passengers(graph, ref_prefix);
+    size_t passenger_pieces = 0;
+    size_t passengers_cut = chop_passengers(graph, to_destroy, passengers, &passenger_pieces);
+
     // destroy the nodes
     size_t removed_node_count = to_destroy.size();
     for (nid_t node_id : to_destroy) {
         handle_t node_handle = graph->get_handle(node_id);
         removed_base_count += graph->get_length(node_handle);
-        dynamic_cast<DeletableHandleGraph*>(graph)->destroy_handle(node_handle);        
+        dynamic_cast<DeletableHandleGraph*>(graph)->destroy_handle(node_handle);
     }
 
     if (progress) {
-        cerr << "[clip-vg]: Drop prefix removed " << removed_base_count << " bases from " << removed_node_count << " nodes in " << removed_path_count << " paths" << endl;        
+        cerr << "[clip-vg]: Drop prefix removed " << removed_base_count << " bases from " << removed_node_count << " nodes in " << removed_path_count << " paths" << endl;
+        if (passengers_cut > 0) {
+            cerr << "[clip-vg]: Cut " << passengers_cut << " passenger paths into " << passenger_pieces
+                 << " pieces where the dropped nodes were" << endl;
+        }
     }
 }
 // Extend each clipped interval outward along its path for as long as unaligned sequence stays
@@ -1465,6 +1670,7 @@ void extend_flanks(const PathHandleGraph* graph,
                    unordered_map<string, vector<pair<int64_t, int64_t>>>& intervals,
                    int64_t max_flank, double threshold,
                    const unordered_set<nid_t>& anchor_nodes, bool have_anchor_prefix,
+                   const unordered_set<path_handle_t>& passengers,
                    bool progress) {
     int64_t total_added = 0;
     size_t num_extended = 0;
@@ -1482,7 +1688,7 @@ void extend_flanks(const PathHandleGraph* graph,
                 offsets.push_back(offset);
                 lengths.push_back(len);
                 unaligned.push_back(!step_is_aligned(graph, handle, path_handle, anchor_nodes,
-                                                     have_anchor_prefix));
+                                                     have_anchor_prefix, passengers));
                 offset += len;
             });
         return offset;
@@ -1764,8 +1970,10 @@ void sever_one_sided_inversions(const PathHandleGraph* graph,
                     ref_offset += graph->get_length(handle);
                 });
         });
+    // passengers neither get severed nor count as coverage either
     auto ignored = [&](const string& path_name) {
-        return !ignore_prefix.empty() && path_name.compare(0, ignore_prefix.length(), ignore_prefix) == 0;
+        return (!ignore_prefix.empty() && path_name.compare(0, ignore_prefix.length(), ignore_prefix) == 0) ||
+            is_passenger_name(path_name, ref_prefix);
     };
     // a one-sided run: where its path would be split, and the junction edge that split drains
     struct Candidate {
@@ -2000,10 +2208,16 @@ void sever_one_sided_inversions(const PathHandleGraph* graph,
     cerr << endl;
 }
 
-unordered_map<string, vector<pair<int64_t, int64_t>>> get_path_intervals(const PathHandleGraph* graph) {
+unordered_map<string, vector<pair<int64_t, int64_t>>> get_path_intervals(const PathHandleGraph* graph,
+                                                                         const string& ref_prefix) {
     unordered_map<string, vector<pair<int64_t, int64_t>>> path_intervals;
     graph->for_each_path_handle([&](path_handle_t path_handle) {
-            string path_name = strip_subpath_name(graph->get_path_name(path_handle));
+            string full_name = graph->get_path_name(path_handle);
+            // what is cut from a passenger is no part of what was clipped
+            if (is_passenger_name(full_name, ref_prefix)) {
+                return;
+            }
+            string path_name = strip_subpath_name(full_name);
             size_t path_len = 0;
             graph->for_each_step_in_path(path_handle, [&](step_handle_t step_handle) {
                     path_len += graph->get_length(graph->get_handle_of_step(step_handle));
