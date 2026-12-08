@@ -1,0 +1,14 @@
+H	VN:Z:1.0
+S	1	ACGTACGTAC
+S	2	TTTTAAAACC
+S	3	GGATTCCAGT
+S	4	CCTTAAGGTT
+L	1	+	2	-	0M
+L	2	-	3	+	0M
+L	3	+	1	+	0M
+L	2	+	2	+	0M
+L	4	+	4	+	0M
+P	x	1+,2-,3+	*
+P	circ1	2-	*
+P	circ2	1+,2-,3+	*
+P	circ3	4-	*

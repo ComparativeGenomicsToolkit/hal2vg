@@ -208,8 +208,9 @@ is "$?" "0" "a reverse-aligned non-reference contig forwardizes without error"
 is "$(ref_rev_steps nr-rev-fwd.vg samp.ctg)" "0" "nodes no path visits forward are flipped"
 is "$(same_path_seqs nr-rev.vg nr-rev-fwd.vg)" "0" "flipping non-reference nodes preserves path sequence"
 
-# -F mints node ids, so it must stay opt-in: cactus runs clip-vg a second time to build the
-# clipped graph, and that run has to keep the id space of the first one
+# -F keeps node ids but stores the nodes it flips reverse complemented, so it must stay opt-in:
+# cactus runs clip-vg a second time to build the clipped graph, and that run has to keep the
+# nodes of the first one as they are (t/flip.t checks that -F itself keeps the ids)
 clip-vg nr-rev.vg -e x > nr-rev-noF.vg
 is "$(ref_rev_steps nr-rev-noF.vg samp.ctg)" "2" "without -F, nodes no path visits forward are left alone"
 is "$(vg stats -N nr-rev.vg)" "$(vg stats -N nr-rev-noF.vg)" "without -F the node count is unchanged"

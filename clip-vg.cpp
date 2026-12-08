@@ -54,8 +54,9 @@ void help(char** argv) {
        << "                              not predictable from any input property [-1]" << endl
        << "    -e, --ref-prefix STR      Forwardize (but don't clip) paths whose name begins with STR" << endl
        << "    -F, --forwardize-nonref   Also forwardize any node that no path visits forward.  Needs -e." << endl
-       << "                              This mints new node ids, so it must not be used on a graph whose" << endl
-       << "                              id space has to stay compatible with one produced earlier." << endl
+       << "                              A flipped node keeps its id but is stored reverse complemented, so" << endl
+       << "                              don't use this on a graph whose nodes have to match, strand for" << endl
+       << "                              strand, those of one produced earlier." << endl
        << "    -c, --allow-cycle         Do not fail with error when reference cycle detected" << endl
        << "    -f, --force-clip          Don't abort with error if clipped node overlapped by multiple paths" << endl
        << "    -r, --name-replace S1>S2  Replace (first occurrence of) S1 with S2 in all path names" << endl
@@ -1074,44 +1075,63 @@ void replace_path_name_substrings(MutablePathMutableHandleGraph* graph, const ve
     }
 }
 
-// Replace a node by its reverse complement, so that every step that visited it backwards
-// now visits it forwards (and every step that visited it forwards now visits it backwards).
-// The incident edges and every step are rewired onto a new node, and the old one destroyed,
-// so the node comes out with a fresh id.
-// Note that this rewrites every step on the node, not just the ones going backwards, so it must
-// not be called while a path containing the node is being traversed.
+// Flip a node in place, storing its reverse complement, so that every step that visited it
+// backwards now visits it forwards (and every step that visited it forwards now visits it
+// backwards).  The node keeps its id.
+//
+// This relies on apply_orientation() taking the paths along with the node.  libhandlegraph's
+// MutableHandleGraph says it "does not update any stored paths", but that is the interface without
+// paths: MutablePathMutableHandleGraph adds that it applies the orientation to every occurrence of
+// the node on every path.  Both graphs load_graph() makes, PackedGraph and HashGraph, do exactly
+// that: they reverse complement the sequence, swap and re-point the edges to other nodes, and flip
+// every step where it stands.  The interface also allows the id to change.  Neither graph changes
+// it, and the callers count on that, so it is checked.
+//
+// Self-loops are the exception: both graphs get them wrong, in the libbdsg pinned here (a2e873b)
+// and on its master (7a2e073).  PackedGraph turns a loop from the node's end back to its start into
+// one reversing loop on each side and garbles either reversing loop; HashGraph does the same with
+// the first.  So they come off before the flip and go back on after it.
+//
+// No step is created or destroyed, so step handles, including those a path traversal is holding,
+// stay valid across a flip.  What a traversal in progress does see change is the orientation of any
+// visit to this node it has yet to reach.
 void flip_node(MutablePathMutableHandleGraph* graph, nid_t node_id) {
-    handle_t handle = graph->flip(graph->get_handle(node_id));
-    handle_t flipped_handle = graph->create_handle(graph->get_sequence(handle));
-    graph->follow_edges(handle, true, [&](handle_t prev_handle) {
-            if (graph->get_id(prev_handle) != graph->get_id(handle)) {
-                graph->create_edge(prev_handle, flipped_handle);
-            }
-        });
-    graph->follow_edges(handle, false, [&](handle_t next_handle) {
-            if (graph->get_id(handle) != graph->get_id(next_handle)) {
-                graph->create_edge(flipped_handle, next_handle);
-            }
-        });
-    // self-loop cases we punted on above:
-    if (graph->has_edge(handle, handle)) {
-        graph->create_edge(flipped_handle, flipped_handle);
+    handle_t fw = graph->get_handle(node_id);
+    handle_t rv = graph->flip(fw);
+    bool end_to_start = graph->has_edge(fw, fw);
+    bool end_to_end = graph->has_edge(fw, rv);
+    bool start_to_start = graph->has_edge(rv, fw);
+    if (end_to_start || end_to_end || start_to_start) {
+        DeletableHandleGraph* del_graph = dynamic_cast<DeletableHandleGraph*>(graph);
+        if (end_to_start) {
+            del_graph->destroy_edge(fw, fw);
+        }
+        if (end_to_end) {
+            del_graph->destroy_edge(fw, rv);
+        }
+        if (start_to_start) {
+            del_graph->destroy_edge(rv, fw);
+        }
     }
-    if (graph->has_edge(handle, graph->flip(handle))) {
-        graph->create_edge(flipped_handle, graph->flip(flipped_handle));
+
+    handle_t flipped = graph->apply_orientation(rv);
+    if (graph->get_id(flipped) != node_id) {
+        cerr << "[clip-vg] error: flipping node " << node_id << " gave it id " << graph->get_id(flipped)
+             << ", but node ids must not change" << endl;
+        exit(1);
     }
-    if (graph->has_edge(graph->flip(handle), handle)) {
-        graph->create_edge(graph->flip(flipped_handle), flipped_handle);
+
+    // the old end is the new start, so a loop from end to start is still one, and the two
+    // reversing loops change places
+    if (end_to_start) {
+        graph->create_edge(flipped, flipped);
     }
-    vector<step_handle_t> steps = graph->steps_of_handle(handle);
-    for (step_handle_t step : steps) {
-        step_handle_t next_step = graph->get_next_step(step);
-        handle_t new_handle = graph->get_is_reverse(graph->get_handle_of_step(step)) ? flipped_handle :
-            graph->flip(flipped_handle);
-        graph->rewrite_segment(step, next_step, {new_handle});
+    if (end_to_end) {
+        graph->create_edge(graph->flip(flipped), flipped);
     }
-    assert(graph->steps_of_handle(handle).empty());
-    dynamic_cast<DeletableHandleGraph*>(graph)->destroy_handle(handle);
+    if (start_to_start) {
+        graph->create_edge(flipped, graph->flip(flipped));
+    }
 }
 
 // bits of the per-node census flags below
@@ -1130,7 +1150,8 @@ void forwardize_paths(MutablePathMutableHandleGraph* graph, const string& ref_pr
         return;
     }
     const nid_t base_id = graph->min_node_id();
-    vector<uint8_t> flags;
+    // flip_node() keeps node ids, so the range is fixed
+    vector<uint8_t> flags(graph->max_node_id() - base_id + 1, 0);
     vector<nid_t> order;                               // first-visit order, for determinism
     unordered_map<nid_t, pair<size_t, size_t>> multi;  // cycled node -> (visits, backwards visits)
 
@@ -1141,17 +1162,11 @@ void forwardize_paths(MutablePathMutableHandleGraph* graph, const string& ref_pr
                 size_t total_steps = 0;
                 order.clear();
                 multi.clear();
-                // flipping mints ids above the old maximum, so the range can grow between paths
-                size_t needed = graph->max_node_id() - base_id + 1;
-                if (flags.size() < needed) {
-                    flags.resize(needed, 0);
-                }
 
-                // Take a census of the path before touching anything.  Flipping from inside
-                // for_each_step_in_path() is not safe: the traversal caches the path's last step up
-                // front and stops only when it reaches it, but flipping rewrites every step on the
-                // node.  A reference cycle whose other visit happens to be that last step therefore
-                // destroys the loop's terminator and walks it off the end of the path.
+                // Take a census of the path before touching anything.  Flipping in place leaves the
+                // traversal itself intact, but whether a node is flipped depends on all of its
+                // visits -- a cycle the reference walks both ways round is left alone -- and a flip
+                // made at its first visit would reverse every later visit before it was counted.
                 graph->for_each_step_in_path(path_handle, [&](step_handle_t step_handle) {
                         handle_t handle = graph->get_handle_of_step(step_handle);
                         nid_t node_id = graph->get_id(handle);
@@ -1274,7 +1289,7 @@ void forwardize_nonref_paths(MutablePathMutableHandleGraph* graph, const string&
     //
     // Each node's decision depends only on its own steps, so it does not matter what
     // order they are visited in.  The flips themselves are applied in node id order so
-    // that the ids handed out to the replacement nodes are deterministic too.
+    // that the output does not depend on it either.
     vector<nid_t> to_flip;
     graph->for_each_handle([&](handle_t handle) {
             nid_t node_id = graph->get_id(handle);
@@ -1310,7 +1325,7 @@ void forwardize_nonref_paths(MutablePathMutableHandleGraph* graph, const string&
     // No verification sweep here on purpose.  It would be a second full pass over every handle and
     // every step -- 40% of this tool's runtime with -e -- and it cannot fire: to_flip was built from
     // a complete sweep with exactly the predicate it would re-test, flip_node() leaves every step on
-    // the replacement node forward, and the ids it mints are never in ref_nodes.
+    // a node it flips forward, and none of those nodes is in ref_nodes.
 }
 
 // this is pasted from libhandlegraph
