@@ -6,7 +6,7 @@ BASH_TAP_ROOT=./bash-tap
 PATH=..:$PATH
 PATH=../deps/hal/bin:$PATH
 
-plan tests 16
+plan tests 20
 
 maf2hal small/small.maf small.hal
 maf2hal small/small2.maf small2.hal
@@ -110,3 +110,28 @@ is $? 0 "halMergeChroms with threads, small chunks and lz4 gives the same alignm
 
 rm -f small.hal small2.hal merged1.hal merged2.hal merged3.hal merged4.hal
 rm -f merged1.maf merged2.maf merged3.maf merged4.maf merged1.stats merged2.stats
+
+### leaving a genome out ###
+
+# --ignoreGenomes gives what halRemoveGenome on every input, then the merge, gives
+maf2hal small/small.maf small.hal
+maf2hal small/small2.maf small2.hal
+halMergeChroms small.hal,small2.hal merged1.hal --ignoreGenomes chimp --threads 2
+halValidate merged1.hal
+is $? 0 "halMergeChroms --ignoreGenomes produces valid hal"
+halMergeChroms small.hal,small2.hal merged3.hal --ignoreGenomes human 2> merged3.err
+isnt $? 0 "halMergeChroms --ignoreGenomes refuses to leave out the root"
+halRemoveGenome small.hal chimp
+halRemoveGenome small2.hal chimp
+halMergeChroms small.hal,small2.hal merged2.hal
+hal2maf merged1.hal merged1.maf
+hal2maf merged2.hal merged2.maf
+diff merged1.maf merged2.maf
+is $? 0 "halMergeChroms --ignoreGenomes gives the alignment of the inputs without the genome"
+halStats merged1.hal > merged1.stats
+halStats merged2.hal > merged2.stats
+diff merged1.stats merged2.stats
+is $? 0 "halMergeChroms --ignoreGenomes gives the genomes of the inputs without the genome"
+
+rm -f small.hal small2.hal merged1.hal merged2.hal merged3.hal merged3.err
+rm -f merged1.maf merged2.maf merged1.stats merged2.stats

@@ -20,6 +20,7 @@
 #include <atomic>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -45,6 +46,9 @@ static void initParser(CLParser* optionsParser) {
                                  "show progress",
                                  false);
     optionsParser->addOption("threads", "threads to compress and decompress with (hdf5 HALs only)", 1);
+    optionsParser->addOption("ignoreGenomes",
+                             "comma-separated (no spaces) list of the root's children to leave out of the merge",
+                             "\"\"");
     optionsParser->setDescription("Merge chromosome HALs into combined file.  Ancestral sequences are renamed as needed to avoid conflicts"
         ". Star trees only");
 }
@@ -55,9 +59,13 @@ static string anc_seq_name(const string& seq_name, size_t idx) {
     return seq_name + "_" + to_string(idx);
 }
 
+// where an input's child goes in the merged root, if it's left out
+static const size_t NO_CHILD = numeric_limits<size_t>::max();
+
 // get the dimensions from all genomes in all input files
 static pair<string, unordered_map<string, vector<Sequence::Info>>> get_hal_dimensions(CLParser* optionsParser,
-                                                                                      const vector<string>& hal_paths) {
+                                                                                      const vector<string>& hal_paths,
+                                                                                      const unordered_set<string>& ignore) {
     // genome -> dimensions (covering all input)
     unordered_map<string, vector<Sequence::Info>> dimensions;
     // to check uniqueness
@@ -85,6 +93,13 @@ static pair<string, unordered_map<string, vector<Sequence::Info>>> get_hal_dimen
                 throw hal_exception("Only star trees (the root's children are all leaves) can be merged, but " +
                                     genome_name + " in " + hal_path + " has children");
             }
+            if (ignore.count(genome_name)) {
+                if (!genome->getParent()) {
+                    throw hal_exception("The root, " + genome_name + ", can't be left out");
+                }
+                alignment->closeGenome(genome);
+                continue;
+            }
             vector<Sequence::Info>& genome_dimensions = dimensions[genome_name];
             // for every sequence
             for (SequenceIteratorPtr seqIt = genome->getSequenceIterator(); not seqIt->atEnd(); seqIt->toNext()) {
@@ -110,7 +125,8 @@ static pair<string, unordered_map<string, vector<Sequence::Info>>> get_hal_dimen
 
 // append each input hal to the out_alignment, one after another.  all arrays are copied over,
 // but need to be adjsuted to reflect their new offsets.
-static void merge_hals(CLParser* optionsParser, AlignmentPtr out_alignment, const vector<string>& in_paths, bool progress) {
+static void merge_hals(CLParser* optionsParser, AlignmentPtr out_alignment, const vector<string>& in_paths,
+                       const unordered_set<string>& ignore, bool progress) {
 
     // keep track of where we are in the output    
     vector<size_t> top_offsets(out_alignment->getChildNames(out_alignment->getRootName()).size(), 0);
@@ -123,8 +139,15 @@ static void merge_hals(CLParser* optionsParser, AlignmentPtr out_alignment, cons
         assert(in_root->getName() == out_root->getName());
         size_t in_root_degree = in_root->getNumChildren();
         size_t out_root_degree = out_root->getNumChildren();
-        vector<const Genome*> in_genomes = {in_root};
+        // the children that are merged
+        vector<string> in_child_names;
         for (const string& in_child_name : in_alignment->getChildNames(in_root->getName())) {
+            if (!ignore.count(in_child_name)) {
+                in_child_names.push_back(in_child_name);
+            }
+        }
+        vector<const Genome*> in_genomes = {in_root};
+        for (const string& in_child_name : in_child_names) {
             in_genomes.push_back(in_alignment->openGenome(in_child_name));
         }
 
@@ -147,10 +170,10 @@ static void merge_hals(CLParser* optionsParser, AlignmentPtr out_alignment, cons
             }
         }
 
-        // make a child index map (in -> out) for the root genome
+        // make a child index map (in -> out) for the root genome, NO_CHILD for the children left out
         // assume : all genomes in in_genome present in out_genome
-        vector<size_t> in_ci_to_out_ci(in_root->getNumChildren());
-        for (const string& in_child_name : in_alignment->getChildNames(in_root->getName())) {
+        vector<size_t> in_ci_to_out_ci(in_root->getNumChildren(), NO_CHILD);
+        for (const string& in_child_name : in_child_names) {
             in_ci_to_out_ci.at(in_root->getChildIndex(in_alignment->openGenome(in_child_name))) =
                 out_root->getChildIndex(out_alignment->openGenome(in_child_name));
         }
@@ -165,7 +188,7 @@ static void merge_hals(CLParser* optionsParser, AlignmentPtr out_alignment, cons
         for (;!in_bi->atEnd(); in_bi->toRight(), out_bi->toRight()) {
             // set the segment in the root genome
             assert(out_bi->bseg()->getArrayIndex() == in_bi->bseg()->getArrayIndex() + bot_offset);
-            assert(out_bi->bseg()->getNumChildren() >= in_bi->bseg()->getNumChildren());
+            assert(out_bi->bseg()->getNumChildren() >= in_child_names.size());
             out_bi->bseg()->setTopParseIndex(NULL_INDEX);
             // determine the sequence-relative coordinate in the input
             const Sequence* in_sequence = in_bi->bseg()->getSequence();
@@ -182,6 +205,9 @@ static void merge_hals(CLParser* optionsParser, AlignmentPtr out_alignment, cons
             }
             for (size_t in_ci = 0; in_ci < in_root_degree; ++in_ci) {
                 size_t out_ci = in_ci_to_out_ci.at(in_ci);
+                if (out_ci == NO_CHILD) {
+                    continue;
+                }
                 assert(out_ci < out_bi->bseg()->getNumChildren());
                 if (in_bi->bseg()->hasChild(in_ci)) {
                     out_bi->bseg()->setChildIndex(out_ci,  in_bi->bseg()->getChildIndex(in_ci) + top_offsets[out_ci]);
@@ -191,7 +217,7 @@ static void merge_hals(CLParser* optionsParser, AlignmentPtr out_alignment, cons
         }
 
         // for every child genome, copy over the top segments
-        for (const string& in_child_name : in_alignment->getChildNames(in_root->getName())) {
+        for (const string& in_child_name : in_child_names) {
             if (progress) { 
                 cerr << "[halMergeChroms]: copying top segments for " << in_child_name << " from " << in_paths[i] << endl;
             }
@@ -232,7 +258,7 @@ static void merge_hals(CLParser* optionsParser, AlignmentPtr out_alignment, cons
 
         // update the offsets to move past the current alignment in all genomes
         bot_offset += in_root->getNumBottomSegments();
-        for (const string& in_child_name : in_alignment->getChildNames(in_root->getName())) {
+        for (const string& in_child_name : in_child_names) {
             const Genome* in_child = in_alignment->openGenome(in_child_name);
             size_t in_ci = in_root->getChildIndex(in_child);
             size_t out_ci = in_ci_to_out_ci[in_ci];
@@ -1009,12 +1035,13 @@ struct GenomePlan {
 struct MergePlan {
     // the root, then its children in the merged root's child order
     vector<GenomePlan> genomes;
-    // for each input, the merged child index of each of its root's children
+    // for each input, the merged child index of each of its root's children (NO_CHILD if it's left out)
     vector<vector<size_t>> child_map;
 };
 
 // Work out where each input goes, and check the merged alignment the API laid out agrees
-static MergePlan make_plan(CLParser* optionsParser, AlignmentPtr out_alignment, const vector<string>& in_paths) {
+static MergePlan make_plan(CLParser* optionsParser, AlignmentPtr out_alignment, const vector<string>& in_paths,
+                           const unordered_set<string>& ignore) {
     MergePlan plan;
     const Genome* out_root = out_alignment->openGenome(out_alignment->getRootName());
     vector<string> child_names = out_alignment->getChildNames(out_root->getName());
@@ -1033,9 +1060,11 @@ static MergePlan make_plan(CLParser* optionsParser, AlignmentPtr out_alignment, 
         const Genome* in_root = in_alignment->openGenome(in_alignment->getRootName());
         vector<const Genome*> in_genomes = {in_root};
         for (const string& name : in_alignment->getChildNames(in_root->getName())) {
-            in_genomes.push_back(in_alignment->openGenome(name));
+            if (!ignore.count(name)) {
+                in_genomes.push_back(in_alignment->openGenome(name));
+            }
         }
-        plan.child_map[f].resize(in_root->getNumChildren());
+        plan.child_map[f].assign(in_root->getNumChildren(), NO_CHILD);
         for (const Genome* in_genome : in_genomes) {
             size_t g = genome_index.at(in_genome->getName());
             GenomePlan& genome = plan.genomes[g];
@@ -1235,10 +1264,14 @@ static void copy_bottom(const MergePlan& plan, hid_t out_file, const vector<hid_
             throw hal_exception(path + " in " + in_paths[part.file] + " is not laid out as expected");
         }
         const int64_t dna_offset = part.dna_offset;
-        // where each of this input's children's top segments start in the merged child
-        vector<int64_t> top_offset(in_degree);
+        // the children of this input that are merged, and where their top segments start in the merged children
+        vector<size_t> kept;
+        vector<int64_t> top_offset(in_degree, 0);
         for (size_t c = 0; c < in_degree; ++c) {
-            top_offset[c] = plan.genomes[1 + child_map[c]].part(part.file).top_offset;
+            if (child_map[c] != NO_CHILD) {
+                kept.push_back(c);
+                top_offset[c] = plan.genomes[1 + child_map[c]].part(part.file).top_offset;
+            }
         }
         ArrayReader reader(in, ws);
         hal_size_t done = 0;
@@ -1263,7 +1296,7 @@ static void copy_bottom(const MergePlan& plan, hid_t out_file, const vector<hid_
                                 put_i64(dst_children + c * BottomLayout::child_size, NULL_INDEX);
                             }
                             const char* src_children = src + layout.children;
-                            for (size_t c = 0; c < in_degree; ++c) {
+                            for (size_t c : kept) {
                                 const char* s = src_children + c * BottomLayout::child_size;
                                 int64_t child = get_i64(s);
                                 if (child != NULL_INDEX) {
@@ -1415,12 +1448,14 @@ int main(int argc, char** argv) {
     string out_hal_path;
     bool progress;
     size_t threads;
+    string ignore_genomes;
     try {
         optionsParser.parseOptions(argc, argv);
         in_hal_paths = optionsParser.getArgument<string>("inFiles");
         out_hal_path = optionsParser.getArgument<string>("outFile");
         progress = optionsParser.getFlag("progress");
         threads = max((size_t)1, optionsParser.getOption<size_t>("threads"));
+        ignore_genomes = optionsParser.getOption<string>("ignoreGenomes");
     }
     catch(exception& e) {
         cerr << e.what() << endl;
@@ -1429,13 +1464,19 @@ int main(int argc, char** argv) {
     }
 
     vector<string> in_paths = chopString(in_hal_paths, ",");
+    unordered_set<string> ignore;
+    if (ignore_genomes != "\"\"") {
+        for (const string& name : chopString(ignore_genomes, ",")) {
+            ignore.insert(name);
+        }
+    }
     bool created = false;
     try {
         // map genome -> dimensions for each input alignment
         if (progress) {
             cerr << "[halMergeChroms]: Scanning dimensions of " << in_paths.size() << " input files." << endl;
         }
-        pair<string, unordered_map<string, vector<Sequence::Info>>> rd = get_hal_dimensions(&optionsParser, in_paths);
+        pair<string, unordered_map<string, vector<Sequence::Info>>> rd = get_hal_dimensions(&optionsParser, in_paths, ignore);
         string& root_name = rd.first;
         unordered_map<string, vector<Sequence::Info>>& dimensions = rd.second;
 
@@ -1459,7 +1500,7 @@ int main(int argc, char** argv) {
 
         bool filled = false;
         if (all_hdf5(&optionsParser, in_paths)) {
-            MergePlan plan = make_plan(&optionsParser, alignment, in_paths);
+            MergePlan plan = make_plan(&optionsParser, alignment, in_paths, ignore);
             if (inputs_fit(plan, in_paths)) {
                 // the API has laid the merged genomes out: close it, then fill their arrays straight through HDF5
                 alignment->close();
@@ -1471,7 +1512,7 @@ int main(int argc, char** argv) {
         }
         if (!filled) {
             // copy over over everything
-            merge_hals(&optionsParser, alignment, in_paths, progress);
+            merge_hals(&optionsParser, alignment, in_paths, ignore, progress);
             if (progress) {
                 cerr << "[halMergeChroms]: Writing merged alignment" << endl;
             }
