@@ -67,8 +67,10 @@ basicLibsDependencies := ${basicLibs}
 
 # hal's hdf5Filters.cpp implements custom HDF5 lz4/zstd codecs, so libHal.a now
 # carries LZ4_/ZSTD_ references.  h5c++'s wrapper config doesn't pull these in,
-# so every binary linking libHal.a needs them spelled out.
-basicLibs += -llz4 -lzstd -ljansson
+# so every binary linking libHal.a needs them spelled out.  halMergeChroms also
+# calls zlib itself, to deflate chunks as HDF5 does.  Ubuntu's h5c++ adds -lz for
+# its static hdf5, but Homebrew's links the shared hdf5 alone, so it's named too.
+basicLibs += -llz4 -lzstd -ljansson -lz
 
 # hdf5 compilation is done through its wrappers.
 # we can speficy our own (sonlib) compilers with these variables:
