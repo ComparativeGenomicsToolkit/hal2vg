@@ -87,7 +87,14 @@ void help(char** argv) {
          << "    -o, --filter-off-ref       Filter mappings that aren't in dominant ref" << endl        
          << "    -v, --verbose              Print deletions" << endl
          << "    -t, --threads N            Number of threads to use (used only for indexing graph) [default: all available]" << endl
-       << endl;
+         << endl
+         << "Every deletion left in the output is reported on stderr, whatever -v says, as a line of tab-separated columns:" << endl
+         << "  '[filter-paf-deletions] deletion left in', query name, query length, the query positions either side" << endl
+         << "  of the jump (end of the mapping before it, start of the one after), the query start and end of the" << endl
+         << "  mappings whose removal would undo it and their matches, reference path, reference start and end" << endl
+         << "  (the anchors either side), deletion size, and the distinct query contigs asserting it (counted as" << endl
+         << "  for -S, with or without -M)" << endl
+         << endl;
 }    
 
 int main(int argc, char** argv) {
@@ -295,9 +302,10 @@ int main(int argc, char** argv) {
     int64_t off_ref_filtered_match_total = 0;
     int64_t iteration = 0;
 
-    // a deletion -m refused to resolve, kept for the support pass (-M/-S).  Rebuilt every inner
-    // iteration, as the decisions are: the last inner iteration filters nothing, so what it leaves
-    // here is exactly the set that survived -m, with nothing an earlier iteration had since resolved.
+    // a deletion -m refused to resolve, kept for the support pass (-M/-S) and the report of what was
+    // left in.  Rebuilt every inner iteration, as the decisions are: the last inner iteration filters
+    // nothing, so what it leaves here is exactly the set that survived -m, with nothing an earlier
+    // iteration had since resolved.
     struct Unresolved {
         path_handle_t ref_path;
         int64_t ref_lo;
@@ -306,9 +314,31 @@ int main(int argc, char** argv) {
         int64_t seg_start;
         int64_t seg_end;
         int64_t seg_matches;
+        // the two lines the jump is between, and its size
+        int64_t cut_prev;
+        int64_t cut_point;
+        int64_t size;
     };
     vector<Unresolved> unresolved;
     bool support_filtered = false;
+
+    // the distinct query contigs asserting u: those whose own deletions in unresolved, on the same
+    // reference path, overlap it reciprocally by at least the overlap threshold
+    auto supporters_of = [&](const Unresolved& u) {
+        unordered_set<string> supporters;
+        int64_t u_len = u.ref_hi - u.ref_lo;
+        for (const Unresolved& v : unresolved) {
+            if (v.ref_path != u.ref_path) {
+                continue;
+            }
+            int64_t ov = min(u.ref_hi, v.ref_hi) - max(u.ref_lo, v.ref_lo);
+            int64_t longest = max(u_len, v.ref_hi - v.ref_lo);
+            if (ov > 0 && longest > 0 && (double)ov / (double)longest >= overlap_threshold) {
+                supporters.insert(v.query_name);
+            }
+        }
+        return supporters;
+    };
 
     do {
       do {
@@ -529,9 +559,9 @@ int main(int argc, char** argv) {
                                      << "\nfor a total of " << min_segment_matches << " matches, which exceeds deletion threshold of " << max_matches_deleted
                                      << endl << endl;
                             }
-                            if (max_filter_abs >= 0 && cut_sizes[j] > 0) {
-                                // remember it for the support pass: the reference span between the two anchors,
-                                // recomputed from the lines that detected it
+                            if (cut_sizes[j] > 0) {
+                                // remember it for the support pass and the report: the reference span between
+                                // the two anchors, recomputed from the lines that detected it
                                 PafDelta d = get_delta(ref_path, paf_lines[cut_prevs[j]], paf_lines[cut_points[j]], mg_to_vg, ref_index, ref_deletions);
                                 Unresolved u;
                                 u.ref_path = ref_path;
@@ -541,6 +571,9 @@ int main(int argc, char** argv) {
                                 u.seg_start = min_segment_start;
                                 u.seg_end = min_segment_end;
                                 u.seg_matches = min_segment_matches;
+                                u.cut_prev = cut_prevs[j];
+                                u.cut_point = cut_points[j];
+                                u.size = cut_sizes[j];
                                 unresolved.push_back(u);
                             }
                         }
@@ -576,18 +609,8 @@ int main(int argc, char** argv) {
               if (u.seg_matches > max_filter_abs || filtered_lines[u.seg_start]) {
                   continue;
               }
-              unordered_set<string> supporters;
+              unordered_set<string> supporters = supporters_of(u);
               int64_t u_len = u.ref_hi - u.ref_lo;
-              for (const Unresolved& v : unresolved) {
-                  if (v.ref_path != u.ref_path) {
-                      continue;
-                  }
-                  int64_t ov = min(u.ref_hi, v.ref_hi) - max(u.ref_lo, v.ref_lo);
-                  int64_t longest = max(u_len, v.ref_hi - v.ref_lo);
-                  if (ov > 0 && longest > 0 && (double)ov / (double)longest >= overlap_threshold) {
-                      supporters.insert(v.query_name);
-                  }
-              }
               if ((int64_t)supporters.size() >= min_support) {
                   continue;
               }
@@ -628,6 +651,31 @@ int main(int argc, char** argv) {
     if (progress) {
         cerr << "[filter-paf-deletions]: Filtering out " << filtered_line_total << " paf lines totaling " << filtered_match_total << " matches" << endl;
     }
+
+    // report every deletion left in, a line each (see help), whatever -v says, for the caller to act on:
+    // one asserted by a single contig is usually a misjoin in it, and makes one giant snarl downstream.
+    // After the loops, unresolved holds exactly these, as neither the last inner iteration nor the
+    // support pass after it filtered anything.  Support is counted as that pass counts it, but for all
+    // of them, those too costly for -M (or without it) included
+    for (const Unresolved& u : unresolved) {
+        int64_t drop_start = numeric_limits<int64_t>::max();
+        int64_t drop_end = -1;
+        for (int64_t k = u.seg_start; k <= u.seg_end; ++k) {
+            if (!filtered_lines[k]) {
+                drop_start = min(drop_start, paf_lines[k].query_start);
+                drop_end = max(drop_end, paf_lines[k].query_end);
+            }
+        }
+        const PafLine& prev_paf = paf_lines[u.cut_prev];
+        const PafLine& cur_paf = paf_lines[u.cut_point];
+        cerr << "[filter-paf-deletions] deletion left in"
+             << "\t" << cur_paf.query_name << "\t" << cur_paf.query_len
+             << "\t" << prev_paf.query_end << "\t" << cur_paf.query_start
+             << "\t" << drop_start << "\t" << drop_end << "\t" << u.seg_matches
+             << "\t" << graph->get_path_name(u.ref_path) << "\t" << u.ref_lo << "\t" << u.ref_hi
+             << "\t" << u.size << "\t" << supporters_of(u).size() << "\n";
+    }
+    cerr << flush;
 
     // output the unfiltered lines
     paf_file.clear();
